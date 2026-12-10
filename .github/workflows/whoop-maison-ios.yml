@@ -1,0 +1,68 @@
+# Whoop maison fork: ONE job that tests the smart-wake detector and builds the iPhone app.
+#
+# Lighter than "Testing build (fork)", which also builds Android and macOS: this only runs what the iPhone
+# needs, then publishes NOOP-whoop-maison.ipa on a rolling `whoop-maison-latest` release, ready to install
+# with SideStore (from the iPhone: SideStore → My Apps → + → pick the downloaded .ipa).
+# Unsigned, no secrets. Runs on every push to main or installation, or by hand from the Actions tab.
+name: Whoop maison (iPhone)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, installation]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: whoop-maison-ios
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    # iOS 26 Liquid Glass (glassEffect) needs the iOS 26 SDK → Xcode 26 → macos-26, like the upstream build.
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Test the smart wake and the 15 indicators (StrandAnalytics)
+        working-directory: Packages/StrandAnalytics
+        run: swift test --filter 'SleepWindowWatcherTests|MyIndicatorsTests'
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build NOOPiOS for device (unsigned, Release)
+        # Release, not Debug: a Debug build's get-task-allow makes a re-signed sideload fail on modern iOS
+        # (upstream #53).
+        run: >-
+          xcodebuild -scheme NOOPiOS -configuration Release -destination 'generic/platform=iOS'
+          -derivedDataPath build/dd
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          build
+
+      - name: Package the sideload .ipa
+        run: |
+          APP=$(find build/dd/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -1)
+          test -n "$APP" || { echo ".app (iphoneos) not found"; exit 1; }
+          # The watch app can't be sideloaded with a free Apple ID; the widget extension stays (Live Activities).
+          rm -rf "$APP/Watch"
+          test -d "$APP/PlugIns/NOOPWidgets.appex" || { echo "NOOPWidgets.appex missing from iOS build"; exit 1; }
+          Tools/prepare-ios-sideload-app.sh "$APP"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          zip -qr NOOP-whoop-maison.ipa Payload
+
+      - name: Publish on the rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=whoop-maison-latest
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --target "${{ github.sha }}" \
+            --title "Whoop maison · $(date -u +%Y-%m-%d) · ${GITHUB_SHA:0:7}" \
+            --notes "NOOP + réveil intelligent + 15 indicateurs. Télécharge NOOP-whoop-maison.ipa sur ton iPhone, puis SideStore → My Apps → + → choisis le fichier."
+          gh release upload "$TAG" NOOP-whoop-maison.ipa --repo "$GITHUB_REPOSITORY" --clobber
